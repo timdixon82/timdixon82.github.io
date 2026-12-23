@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # pre-tool-use.sh: the team's safety gate.
 #
-# Runs before Bash and GitHub MCP tool calls. It does three things:
+# Runs before Bash and GitHub MCP tool calls. It does four things:
 #   1. Hard-denies any action on the CLAUDE.md deny-list. Never overridable.
-#   2. Allows an action pre-approved in the current work folder's brief.md,
+#   2. Forces a prompt for a pull request merge, or a push that may reach main.
+#   3. Allows an action pre-approved in the current work folder's brief.md,
 #      under the "Approved GitHub actions" heading.
-#   3. Otherwise stays silent, so Claude Code's normal permission prompt runs.
+#   4. Otherwise stays silent, so Claude Code's normal permission rules apply.
 #
 # The deny patterns below are anchored to command syntax (verbs and flags),
 # not bare words. See docs/decisions/004-safety-hook-matching.md.
@@ -25,7 +26,7 @@ else
   action="$tool_name $(printf '%s' "$input" | jq -rc '.tool_input // {}' 2>/dev/null)"
 fi
 
-decision() {  # $1 = allow or deny, $2 = reason
+decision() {  # $1 = allow, ask or deny, $2 = reason
   jq -nc --arg d "$1" --arg r "$2" \
     '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:$d,permissionDecisionReason:$r}}'
   exit 0
@@ -166,6 +167,22 @@ if [ "$tool_name" = "Bash" ]; then
     python3 "$(dirname "${BASH_SOURCE[0]}")/_lib/command_gate.py" 2>/dev/null)
   case "$gate_out" in
     "ok "*) gate_ok=" ${gate_out#ok } " ;;
+  esac
+fi
+
+# Push guard (work folder 069): a command the gate did not pre-approve is denied if
+# it forces, deletes, mirrors or prunes a push, and prompts if it merges a pull
+# request or pushes without proof that main and master are not the target.
+if [ "$tool_name" = "Bash" ] && [ -z "$gate_ok" ]; then
+  guard_out=$(_HOOK_MODE=guard _HOOK_ACTION="$action" _HOOK_CWD="$hook_cwd" \
+    python3 "$(dirname "${BASH_SOURCE[0]}")/_lib/command_gate.py" 2>/dev/null)
+  ask_reason="This may push to main or master, or merge a pull request. Only Tim can approve that."
+  case "$guard_out" in
+    ok) : ;;
+    deny) decision deny "Blocked by the hard deny-list in CLAUDE.md. A push that forces, deletes, mirrors or prunes is never permitted." ;;
+    ask) decision ask "$ask_reason" ;;
+    *)  # The guard failed to run: fail closed for anything that looks risky.
+      if printf '%s' "$action" | grep -qE 'git.*push|gh.*merge'; then decision ask "$ask_reason"; fi ;;
   esac
 fi
 
