@@ -308,14 +308,15 @@ def inside_project(path, project):
     return real == root or real.startswith(root + os.sep)
 
 
-def git_parts(tokens, cwd, project):
+def git_parts(tokens, cwd, project, anywhere=False):
     """For 'git [-C path] ...' return (args after git, directory it runs in), else None.
 
-    The directory (hook cwd, or -C resolved with links) must be the project or inside it.
+    The directory (hook cwd, or -C resolved with links) must be the project or inside it,
+    unless anywhere is set (the push guard, which never allows, only declines to ask).
     """
     if tokens[:1] != ["git"]:
         return None
-    if not project or (cwd and not inside_project(cwd, project)):
+    if not anywhere and (not project or (cwd and not inside_project(cwd, project))):
         return None
     rest, directory = tokens[1:], (os.path.realpath(cwd) if cwd else None)
     if rest[:1] == ["-C"]:
@@ -330,7 +331,7 @@ def git_parts(tokens, cwd, project):
             directory = os.path.join(cwd, p)
         else:
             return None  # relative path and no cwd: cannot resolve
-        if not inside_project(directory, project):
+        if not anywhere and not inside_project(directory, project):
             return None
         directory = os.path.realpath(directory)
         rest = rest[2:]
@@ -360,9 +361,138 @@ def mcp_main():
                          os.environ.get("_HOOK_PROJECT", "")) else "refuse")
 
 
+# Push guard (work folder 069). It runs for commands the gate did not pre-approve.
+# shortcut: a push inside a script file, alias or variable is not seen; a GitHub
+# ruleset on main is the control for that.
+SEPARATORS = "();<>|&\n"
+SHELLS = ("bash", "sh", "zsh", "dash", "eval")
+GIT_VALUED = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env")
+# A quoted heredoc given as a commit message or body is data, not commands.
+MSG_HEREDOC = re.compile(
+    r"((?:-m|--message|-b|--body)[ =])\"\$\(cat <<'([A-Za-z_]\w*)'\n(.*?)\n\2\n\)\"", re.S)
+# Group 1 is a quoted or escaped span to keep; otherwise the match is a comment.
+COMMENT = re.compile(
+    r"""(\$'(?:\\.|[^'\\])*'|'[^']*'|"(?:\\.|[^"\\])*"|\\.)|(?<![^\s;&|()<>])#[^\n]*""", re.S)
+
+
+def collapse_message(m):
+    """Bash ends a heredoc at the first delimiter line, so a body holding one runs commands."""
+    return m.group(0) if m.group(2) in m.group(3).split("\n") else m.group(1) + "MSG"
+
+
+def segments(text):
+    """Split a shell command into the token lists of its simple commands."""
+    lex = shlex.shlex(text, posix=True, punctuation_chars=SEPARATORS)
+    lex.whitespace = " \t\r"
+    lex.whitespace_split = True
+    lex.commenters = ""
+    seg = []
+    for t in lex:
+        if t and set(t) <= set(SEPARATORS):
+            yield seg
+            seg = []
+        else:
+            seg.append(t)
+    yield seg
+
+
+def calls(text, depth=0):
+    """Yield (program, args) for every git or gh, including inside nested shell strings."""
+    # Read with comments stripped (an apostrophe in one must not hide later lines)
+    # and as written (so a wrongly stripped '#' cannot hide anything).
+    found, error = [], None
+    for reading in dict.fromkeys((COMMENT.sub(lambda m: m.group(1) or "", text), text)):
+        try:
+            found += list(segments(reading))
+        except ValueError as e:
+            error = e
+    if error and not found:
+        raise error
+    for seg in found:
+        shell = any(os.path.basename(t) in SHELLS for t in seg)
+        for i, t in enumerate(seg):
+            name = os.path.basename(t.lstrip("`$")).lower()
+            if name in ("git", "gh"):
+                yield name, seg[i + 1:]
+            elif name == "git-push":
+                yield "git", ["push"] + seg[i + 1:]
+            if depth < 3 and (" " in t or "\n" in t) and (shell or "$(" in t or "`" in t):
+                yield from calls(t, depth + 1)
+
+
+def push_args(args):
+    """The arguments after 'push' if this git call is a push, else None."""
+    k = 0
+    while k < len(args) and args[k].startswith("-"):
+        k += 2 if args[k] in GIT_VALUED else 1
+    return args[k + 1:] if args[k:k + 1] == ["push"] else None
+
+
+def destructive(args):
+    """True for a forced, deleting, mirroring or pruning push argument."""
+    options = True
+    for a in args:
+        if a == "--":
+            options = False
+        elif a.startswith("+") or (a.startswith(":") and len(a) > 1):
+            return True
+        elif options and a.startswith("--"):
+            # git accepts any unambiguous shortening of a long option.
+            name = a[2:].partition("=")[0]
+            if any(len(name) >= least and full.startswith(name)
+                   for full, least in (("delete", 2), ("mirror", 1), ("prune", 3))):
+                return True
+        elif options and a.startswith("-") and set("fd") & set(a[1:].split("o")[0]):
+            return True  # -o takes a value, so letters after it are not options
+    return False
+
+
+def is_merge(args):
+    """True if these gh arguments are 'pr merge', wherever -R sits."""
+    words, skip = [], False
+    for a in args:
+        if skip:
+            skip = False
+        elif a in ("-R", "--repo"):
+            skip = True
+        elif not a.startswith("-"):
+            words.append(a)
+    return words[:2] == ["pr", "merge"]
+
+
+def proven_push(cmd, cwd):
+    """True only for one simple push that cannot reach main or master."""
+    norm = walk(cmd)
+    if norm is None:
+        return False
+    g = git_parts(shlex.split(norm), cwd, None, anywhere=True)
+    return bool(g and g[0][:1] == ["push"] and push_allowed(g[0][1:], g[1]))
+
+
+def guard(cmd, cwd):
+    """'deny', 'ask' or 'ok' (no opinion) for a command."""
+    text = MSG_HEREDOC.sub(collapse_message, cmd.replace("\\\n", ""))
+    try:
+        found = list(calls(text))
+    except ValueError:  # unreadable quoting: ask if it looks like a push or merge
+        risky = re.search(r"\bgit\b[\s\S]*\bpush\b|\bgh\b[\s\S]*\bmerge\b", text)
+        return "ask" if risky else "ok"
+    pushes = [p for n, a in found if n == "git" for p in [push_args(a)] if p is not None]
+    if any(destructive(p) for p in pushes):
+        return "deny"
+    if any(n == "gh" and is_merge(a) for n, a in found):
+        return "ask"
+    if pushes and not proven_push(cmd, cwd):
+        return "ask"
+    return "ok"
+
+
 def main():
     if os.environ.get("_HOOK_MODE") == "mcp":
         return mcp_main()
+    if os.environ.get("_HOOK_MODE") == "guard":
+        print(guard(os.environ.get("_HOOK_ACTION", ""), os.environ.get("_HOOK_CWD", "")))
+        return
     cmd = os.environ.get("_HOOK_ACTION", "")
     project = os.environ.get("_HOOK_PROJECT", "")
     cwd = os.environ.get("_HOOK_CWD", "")
