@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.0](https://github.com/timdixon82/timdixon82.github.io/compare/v0.4.0...v0.5.0) (2026-12-24)
+
+
+### Features
+
+* add AccessVocaster project card ([0563fef](https://github.com/timdixon82/timdixon82.github.io/commit/0563fefde8a243f6b0b873da0bb31eb2e98eb650))
+* add AccessVocaster project card ([be86d44](https://github.com/timdixon82/timdixon82.github.io/commit/be86d4439641545148a750debff33cca65959745))
+
 ## [0.4.0](https://github.com/timdixon82/timdixon82.github.io/compare/v0.3.1...v0.4.0) (2026-11-02)
 
 
